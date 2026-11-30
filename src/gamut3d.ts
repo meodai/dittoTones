@@ -231,7 +231,13 @@ export function createGamutView(container: HTMLElement) {
         const hexes = colors.map((c) => formatHex(c));
         pushLine({ pts, colors: hexes, width: 4, alpha: 1 });
         pts.forEach((p, i) => pushPt({ p, color: hexes[i], r: 6, alpha: 1, stroke: '#fff' }));
-        pushPt({ p: labPos(data.input), color: formatHex(data.input), r: 9, alpha: 1, stroke: '#000' });
+        pushPt({
+          p: labPos(data.input),
+          color: formatHex(data.input),
+          r: 9,
+          alpha: 1,
+          stroke: '#000',
+        });
       }
     }
 

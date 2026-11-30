@@ -95,7 +95,7 @@ interface GenerateResult {
   - `exact` — the input sits almost exactly on a reference shade; that ramp is used as-is
   - `single` — one ramp was close enough to use alone
   - `blend` — the two nearest ramps were interpolated to approximate the input's character
-- **`diff`** is the Euclidean distance in OKLCH between the input and the source's matched shade — lower means a closer match.
+- **`diff`** is the Euclidean distance in OKLCH between the input and the source ramp's closest shade — lower means a closer match.
 - **`weight`** is each source's share of a blend (`1` for `exact`/`single`).
 
 ## How it works
@@ -103,8 +103,8 @@ interface GenerateResult {
 1. **Parse input** — converts the input into `Oklch` via `culori`
 2. **Handle neutrals** — if chroma is very low, picks the “most neutral” ramp (warning if none is actually neutral), preserves the input’s hue/chroma tint (or the ramp’s own tint for pure grays), and rescales lightness around the matched shade
 3. **Find closest match** — finds the nearest ramp color by Euclidean distance in OKLCH (`diff`)
-4. **Pick strategy** — `exact` if `diff` is below a small threshold, otherwise `single` (one ramp) or `blend` (two ramps; second ramp chosen by Euclidean distance in OKLCH at the matched shade, blended in Cartesian OKLAB to preserve chroma)
-5. **Rotate hue + correct L/C** — sets the target hue across the scale (optionally preserving hue offsets from reference ramps), then adjusts lightness and chroma:
+4. **Pick strategy** — `exact` if `diff` is below a small threshold, otherwise `blend` the two closest chromatic ramps (by each ramp's closest shade), interpolated in Cartesian OKLAB to preserve chroma. Weights are inverse-square distances measured against the third-closest ramp, so a ramp's weight fades to zero before it is swapped out and nearby inputs never produce jumping palettes. `single` is used when there is only one chromatic ramp
+5. **Rotate hue + correct L/C** — sets the target hue across the scale, keeping the reference ramps' hue drift relative to the matched shade (e.g. yellows drifting toward orange in the darks; offsets fade out where the reference chroma is too low for its hue to mean anything, and are skipped for neutrals), then adjusts lightness and chroma:
    - **Lightness**: Uses piecewise linear interpolation anchored at 0 (black) and 1 (white). This ensures the matched shade hits the target lightness exactly, while preventing lighter shades from being clamped to white or becoming too dark.
    - **Chroma**: Uses a hybrid approach. If the target chroma is higher than the reference, it applies **linear scaling** for lower chroma values (preserving delicate pastels) and **power curve scaling** for higher chroma values (preventing oversaturation in the most colorful shades). If the target chroma is lower, it uses a constant offset.
 
@@ -144,9 +144,9 @@ Two constraints to be aware of:
 const ditto = new DittoTones({
   ramps: myRamps,
   // Preserve hue shifts from reference ramps across the scale.
-  // e.g. Tailwind blues shift toward purple in dark shades.
-  // Default: false (flat hue across all shades)
-  preserveHueOffsets: true,
+  // e.g. Tailwind yellows drift toward orange, blues toward violet in dark shades.
+  // Default: true — set to false for a flat hue across all shades
+  preserveHueOffsets: false,
   // Map output colors to sRGB gamut by reducing chroma.
   // Prevents out-of-gamut colors when converting to hex.
   // Default: true — set to false to keep raw OKLCH values
@@ -196,9 +196,9 @@ npm test        # Run tests in watch mode
      │      yes        no
      │       │         │
      │       ▼         ▼
-     │  Use single   Pick second ramp
-     │     ramp      (closest by OKLCH
-     │               distance at shade)
+     │  Use single   Pick two closest
+     │     ramp      chromatic ramps
+     │               (OKLCH distance)
      │                 │
      │           ┌─────┴─────┐
      │           ▼           ▼
@@ -221,6 +221,16 @@ npm test        # Run tests in watch mode
 
 ### Unreleased
 
+- **Breaking:** `preserveHueOffsets` now defaults to `true` — palettes follow
+  the reference ramps' hue drift (e.g. yellows shifting toward orange in the
+  darks). Pass `preserveHueOffsets: false` for a flat hue.
+- Blending is now continuous: the two closest ramps are weighted relative to
+  the third, so a small change of the input no longer makes the palette jump
+  when the blend partner changes. `sources[].diff` is now each ramp's distance
+  at its closest shade.
+- Hue offsets fade out where the reference chroma is too low for its hue to be
+  meaningful (fixes e.g. yellow inputs getting blue darks when blended with a
+  tinted gray), and are not applied to neutral scales.
 - **Breaking:** `gamutMap` now defaults to `true` — output is mapped into sRGB
   by reducing chroma. Pass `gamutMap: false` for the previous behavior.
 - Reference ramps are now published as package subpaths
