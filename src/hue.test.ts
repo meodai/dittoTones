@@ -49,6 +49,43 @@ describe('hue offsets', () => {
   });
 });
 
+describe('blend neighbours', () => {
+  const signed = (from: number, to: number) => ((to - from + 540) % 360) - 180;
+
+  for (const [name, ramps] of [
+    ['tailwind', tailwindRamps],
+    ['radix', radixRamps],
+  ] as const) {
+    it(`${name}: blends the ramps on either side of the input hue`, () => {
+      const d = new DittoTones({ ramps });
+      // rampHueAt is private; it gives each ramp's hue at the input lightness
+      const hueAt = (n: string, l: number) => (d as any).rampHueAt(n, l) as number;
+      for (const [l, c] of [
+        [0.8, 0.16],
+        [0.5, 0.14],
+      ]) {
+        for (let h = 0; h < 360; h += 3) {
+          const r = d.generate(`oklch(${l} ${c} ${h})`);
+          if (r.method !== 'blend') continue;
+          const [a, b] = r.sources.map((s) => signed(h, hueAt(s.name, l)));
+          expect(a * b).toBeLessThanOrEqual(1e-6);
+        }
+      }
+    });
+  }
+
+  it('does not use muted ramps (grays, browns) as blend partners', () => {
+    const d = new DittoTones({ ramps: radixRamps });
+    const muted = ['gray', 'mauve', 'slate', 'sage', 'olive', 'sand', 'bronze', 'gold', 'brown'];
+    for (let h = 0; h < 360; h += 5) {
+      const r = d.generate(`oklch(0.6 0.06 ${h})`);
+      if (r.method === 'blend') {
+        for (const s of r.sources) expect(muted).not.toContain(s.name);
+      }
+    }
+  });
+});
+
 describe('continuity', () => {
   // Sweeping the input around the hue wheel must not make the palette jump
   // while the matched shade stays the same. (A change of matched shade
@@ -58,7 +95,7 @@ describe('continuity', () => {
     ['radix', radixRamps],
   ];
   const STEP = 0.5;
-  const MAX_DELTA_E = 0.08;
+  const MAX_DELTA_E = 0.06;
 
   for (const [name, ramps] of cases) {
     for (const preserveHueOffsets of [true, false]) {

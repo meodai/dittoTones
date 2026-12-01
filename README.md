@@ -103,7 +103,7 @@ interface GenerateResult {
 1. **Parse input** — converts the input into `Oklch` via `culori`
 2. **Handle neutrals** — if chroma is very low, picks the “most neutral” ramp (warning if none is actually neutral), preserves the input’s hue/chroma tint (or the ramp’s own tint for pure grays), and rescales lightness around the matched shade
 3. **Find closest match** — finds the nearest ramp color by Euclidean distance in OKLCH (`diff`)
-4. **Pick strategy** — `exact` if `diff` is below a small threshold, otherwise `blend` the two closest chromatic ramps (by each ramp's closest shade), interpolated in Cartesian OKLAB to preserve chroma. Weights are inverse-square distances measured against the third-closest ramp, so a ramp's weight fades to zero before it is swapped out and nearby inputs never produce jumping palettes. `single` is used when there is only one chromatic ramp
+4. **Pick strategy** — `exact` if `diff` is below a small threshold, otherwise `blend` the two ramps on either side of the input's hue (each ramp's hue measured at the input's lightness), weighted by angle and interpolated in Cartesian OKLAB to preserve chroma. An input sitting on a ramp's hue gets that ramp at 100%, so palettes change smoothly as the input moves around the wheel. Only vivid ramps (peak chroma ≥ 0.09) act as blend neighbours; muted ramps such as grays, browns or golds are used when the input matches them closely (`exact`). `single` is used when fewer than two ramps can blend
 5. **Rotate hue + correct L/C** — sets the target hue across the scale, keeping the reference ramps' hue drift relative to the matched shade (e.g. yellows drifting toward orange in the darks; offsets fade out where the reference chroma is too low for its hue to mean anything, and are skipped for neutrals), then adjusts lightness and chroma:
    - **Lightness**: Uses piecewise linear interpolation anchored at 0 (black) and 1 (white). This ensures the matched shade hits the target lightness exactly, while preventing lighter shades from being clamped to white or becoming too dark.
    - **Chroma**: Uses a hybrid approach. If the target chroma is higher than the reference, it applies **linear scaling** for lower chroma values (preserving delicate pastels) and **power curve scaling** for higher chroma values (preventing oversaturation in the most colorful shades). If the target chroma is lower, it uses a constant offset.
@@ -196,9 +196,9 @@ npm test        # Run tests in watch mode
      │      yes        no
      │       │         │
      │       ▼         ▼
-     │  Use single   Pick two closest
-     │     ramp      chromatic ramps
-     │               (OKLCH distance)
+     │  Use single   Pick the vivid ramps
+     │     ramp      left and right of
+     │               the input's hue
      │                 │
      │           ┌─────┴─────┐
      │           ▼           ▼
@@ -224,10 +224,11 @@ npm test        # Run tests in watch mode
 - **Breaking:** `preserveHueOffsets` now defaults to `true` — palettes follow
   the reference ramps' hue drift (e.g. yellows shifting toward orange in the
   darks). Pass `preserveHueOffsets: false` for a flat hue.
-- Blending is now continuous: the two closest ramps are weighted relative to
-  the third, so a small change of the input no longer makes the palette jump
-  when the blend partner changes. `sources[].diff` is now each ramp's distance
-  at its closest shade.
+- Blending now uses the ramps on either side of the input's hue (weighted by
+  angle) instead of the two closest ones, which often both sat on the same
+  side. Palettes change smoothly around the hue wheel, and muted ramps (grays,
+  browns, golds) are no longer blend partners. `sources[].diff` is now each
+  ramp's distance at its closest shade.
 - Hue offsets fade out where the reference chroma is too low for its hue to be
   meaningful (fixes e.g. yellow inputs getting blue darks when blended with a
   tinted gray), and are not applied to neutral scales.
