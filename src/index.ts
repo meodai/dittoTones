@@ -5,7 +5,7 @@ export type { Oklch };
 
 export interface DittoTonesOptions {
   ramps: Map<string, Ramp>;
-  /** Preserve hue offsets from reference ramps (default: false) */
+  /** Preserve hue offsets (hue drift) from reference ramps (default: true) */
   preserveHueOffsets?: boolean;
   /** Map output to sRGB gamut (default: true) */
   gamutMap?: boolean;
@@ -24,11 +24,22 @@ export class DittoTones {
   private shadeKeys: string[];
   private diff: (a: Oklch, b: Oklch) => number;
   private neutralRampName: string;
+  private achromaticRamps = new Set<string>();
   private preserveHueOffsets: boolean;
   private gamutMapEnabled: boolean;
 
   private static EXACT_THRESHOLD = 0.02;
   private static NEUTRAL_CHROMA = 0.02;
+  /** Chroma range over which a ramp's hue goes from untrusted (0) to trusted (1). */
+  private static HUE_TRUST_MIN = 0.02;
+  private static HUE_TRUST_MAX = 0.06;
+
+  private static hueTrust(c: number): number {
+    const t =
+      (c - DittoTones.HUE_TRUST_MIN) / (DittoTones.HUE_TRUST_MAX - DittoTones.HUE_TRUST_MIN);
+    const x = Math.max(0, Math.min(1, t));
+    return x * x * (3 - 2 * x);
+  }
 
   constructor(options: DittoTonesOptions) {
     this.ramps = options.ramps;
@@ -45,7 +56,7 @@ export class DittoTones {
     }
 
     this.diff = differenceEuclidean('oklch');
-    this.preserveHueOffsets = options.preserveHueOffsets ?? false;
+    this.preserveHueOffsets = options.preserveHueOffsets ?? true;
     this.gamutMapEnabled = options.gamutMap ?? true;
 
     const neutral = this.findBestNeutralRamp();
@@ -70,6 +81,7 @@ export class DittoTones {
         }
       }
       const avg = count > 0 ? total / count : Infinity;
+      if (avg < DittoTones.NEUTRAL_CHROMA) this.achromaticRamps.add(rampName);
       if (avg < best.avgChroma) best = { name: rampName, avgChroma: avg };
     }
     return best;
@@ -89,12 +101,31 @@ export class DittoTones {
       return this.generateFromSingleRamp(parsed, rampName, shade, diff);
     }
 
-    const second = this.findSecondClosest(parsed, shade, rampName);
-    if (!second) {
+    const ranked = this.rankChromaticRamps(parsed);
+    if (ranked.length < 2) {
       return this.generateFromSingleRamp(parsed, rampName, shade, diff);
     }
 
-    return this.generateBlended(parsed, shade, rampName, diff, second.rampName, second.diff);
+    return this.generateBlended(parsed, ranked);
+  }
+
+  /**
+   * Chromatic ramps sorted by their closest distance to `color` (min over all
+   * shades). Using the per-ramp minimum keeps each distance continuous in the
+   * input, which keeps the blend weights continuous too.
+   */
+  private rankChromaticRamps(color: Oklch): { name: string; diff: number }[] {
+    const ranked: { name: string; diff: number }[] = [];
+    for (const [name, ramp] of this.ramps) {
+      if (this.achromaticRamps.has(name)) continue;
+      let best = Infinity;
+      for (const c of Object.values(ramp)) {
+        if (!c) continue;
+        best = Math.min(best, this.diff(color, c as Oklch));
+      }
+      ranked.push({ name, diff: best });
+    }
+    return ranked.sort((a, b) => a.diff - b.diff);
   }
 
   private findClosestMatch(color: Oklch) {
@@ -106,24 +137,6 @@ export class DittoTones {
         if (distance < best.diff) best = { rampName, shade, diff: distance };
       }
     }
-    return best;
-  }
-
-  private findSecondClosest(color: Oklch, shade: string, excludeRamp: string) {
-    let best: { rampName: string; diff: number } | null = null;
-
-    for (const [rampName, ramp] of this.ramps) {
-      if (rampName === excludeRamp) continue;
-      const rampColor = ramp[shade];
-      if (!rampColor || (rampColor.c ?? 0) < DittoTones.NEUTRAL_CHROMA) continue;
-
-      const distance = this.diff(color, rampColor as Oklch);
-
-      if (!best || distance < best.diff) {
-        best = { rampName, diff: distance };
-      }
-    }
-
     return best;
   }
 
@@ -140,7 +153,8 @@ export class DittoTones {
     // low-chroma branch shifts chroma additively), and rescales lightness with
     // the same piecewise-linear mapping as chromatic scales. For achromatic
     // input (h: undefined) it keeps each shade's own ramp hue.
-    const scale = this.buildScale(ramp, parsed, shade);
+    // Hue offsets are skipped: a gray ramp's hue is noise, not intent.
+    const scale = this.buildScale(ramp, parsed, shade, false);
 
     return {
       inputColor: parsed,
@@ -168,17 +182,20 @@ export class DittoTones {
     };
   }
 
-  private generateBlended(
-    parsed: Oklch,
-    shade: string,
-    ramp1Name: string,
-    diff1: number,
-    ramp2Name: string,
-    diff2: number
-  ): GenerateResult {
-    const ramp1 = this.ramps.get(ramp1Name)!;
-    const ramp2 = this.ramps.get(ramp2Name)!;
-    const t = diff1 + diff2 > 0 ? diff1 / (diff1 + diff2) : 0.5;
+  private generateBlended(parsed: Oklch, ranked: { name: string; diff: number }[]): GenerateResult {
+    const [first, second, third] = ranked;
+    const ramp1 = this.ramps.get(first.name)!;
+    const ramp2 = this.ramps.get(second.name)!;
+
+    // Inverse-square-distance weights, measured relative to the third-closest
+    // ramp. A ramp's weight reaches exactly 0 at the moment it would swap rank
+    // with the third one, so swapping which ramps are blended never makes the
+    // palette jump.
+    const inv = (d: number) => (Number.isFinite(d) ? 1 / (d * d) : 0);
+    const cutoff = third ? inv(third.diff) : 0;
+    const w1 = Math.max(0, inv(first.diff) - cutoff);
+    const w2 = Math.max(0, inv(second.diff) - cutoff);
+    const t = w1 + w2 > 0 ? w2 / (w1 + w2) : 0.5;
 
     const blendedRamp: Ramp = {};
     for (const shadeKey of this.shadeKeys) {
@@ -191,6 +208,7 @@ export class DittoTones {
       blendedRamp[shadeKey] = oklch(interpolate([c1, c2], 'oklab')(t)) as Oklch;
     }
 
+    const shade = this.findClosestShadeInRamp(parsed, blendedRamp);
     const scale = this.buildScale(blendedRamp, parsed, shade);
 
     return {
@@ -198,8 +216,8 @@ export class DittoTones {
       matchedShade: shade,
       method: 'blend',
       sources: [
-        { name: ramp1Name, diff: diff1, weight: 1 - t },
-        { name: ramp2Name, diff: diff2, weight: t },
+        { name: first.name, diff: first.diff, weight: 1 - t },
+        { name: second.name, diff: second.diff, weight: t },
       ],
       scale,
     };
@@ -215,28 +233,35 @@ export class DittoTones {
     return best.shade;
   }
 
-  private buildScale(ramp: Ramp, target: Oklch, matchedShade: string): Record<string, Oklch> {
+  private buildScale(
+    ramp: Ramp,
+    target: Oklch,
+    matchedShade: string,
+    allowHueOffsets = true
+  ): Record<string, Oklch> {
     // Achromatic input (e.g. pure gray) has h: undefined — keep each shade's
     // own ramp hue instead of falling back to hue 0 (red).
     const targetHue = target.h;
     const matchedPt = ramp[matchedShade];
     const matchedHue = matchedPt?.h ?? 0;
+    const useOffsets = this.preserveHueOffsets && allowHueOffsets && targetHue !== undefined;
+    const matchedTrust = DittoTones.hueTrust(matchedPt?.c ?? 0);
 
     const rotated: Record<string, Oklch> = {};
     for (const [shade, pt] of Object.entries(ramp)) {
       if (!pt) continue;
       let h = targetHue ?? pt.h;
-      if (this.preserveHueOffsets && targetHue !== undefined) {
+      if (useOffsets) {
         // Preserve hue offsets from the reference ramp relative to the matched shade.
         // Real design-system ramps often have deliberate hue shifts across the lightness
-        // range (e.g., Tailwind blues shift toward purple in dark shades).
-        const ptHue = pt.h ?? 0;
-        let hueOffset = ptHue - matchedHue;
+        // range (e.g. Tailwind yellows drift toward orange, blues toward violet in darks).
+        // Hue is meaningless near zero chroma, so offsets fade out where either the
+        // shade or the matched shade has too little chroma to trust its hue.
+        let hueOffset = (pt.h ?? 0) - matchedHue;
         if (hueOffset > 180) hueOffset -= 360;
         if (hueOffset < -180) hueOffset += 360;
-        h = targetHue + hueOffset;
-        if (h < 0) h += 360;
-        if (h >= 360) h -= 360;
+        hueOffset *= matchedTrust * DittoTones.hueTrust(pt.c ?? 0);
+        h = (((targetHue! + hueOffset) % 360) + 360) % 360;
       }
       rotated[shade] = { mode: 'oklch', l: pt.l, c: pt.c ?? 0, h };
     }
